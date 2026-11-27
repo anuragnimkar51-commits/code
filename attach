@@ -1,0 +1,200 @@
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from awsglue.utils import getResolvedOptions
+from awsglue.context import GlueContext
+from awsglue.job import Job
+from pyspark import StorageLevel
+from pyspark.context import SparkContext
+from pyspark.sql import functions as F
+from pyspark.sql.types import StructType, StructField, StringType
+
+
+# ---------------------------------------------------------------------------
+# 1. Job parameters
+#    Required : --DEST_BUCKET, --DEST_PREFIX
+#    Optional : --SOURCE_BUCKET, --SOURCE_PREFIX, --PATH_COLUMN, --AUDIT_LOG_PREFIX,
+#               --NUM_PARTITIONS, --THREADS_PER_TASK, --SKIP_EXISTING, --AUDIT_LOG_FILES
+# ---------------------------------------------------------------------------
+def get_optional_arg(name, default=None):
+    """getResolvedOptions fails on missing args, so check sys.argv first."""
+    if f"--{name}" in sys.argv:
+        return getResolvedOptions(sys.argv, [name])[name]
+    return default
+
+
+args = getResolvedOptions(sys.argv, ["JOB_NAME", "DEST_BUCKET", "DEST_PREFIX"])
+
+DEST_BUCKET = args["DEST_BUCKET"]
+DEST_PREFIX = args["DEST_PREFIX"].strip("/")
+SOURCE_BUCKET = get_optional_arg("SOURCE_BUCKET")               # only needed if paths are keys, not s3:// URIs
+SOURCE_PREFIX = (get_optional_arg("SOURCE_PREFIX", "") or "").strip("/")
+PATH_COLUMN = get_optional_arg("PATH_COLUMN", "attachment_path")
+AUDIT_LOG_PREFIX = (get_optional_arg("AUDIT_LOG_PREFIX", "audit_logs") or "audit_logs").strip("/")
+NUM_PARTITIONS = int(get_optional_arg("NUM_PARTITIONS", "1000"))       # Spark tasks
+THREADS_PER_TASK = int(get_optional_arg("THREADS_PER_TASK", "32"))     # parallel S3 calls inside each task
+SKIP_EXISTING = get_optional_arg("SKIP_EXISTING", "false").lower() == "true"  # true = HEAD destination first (restartable)
+AUDIT_LOG_FILES = int(get_optional_arg("AUDIT_LOG_FILES", "20"))       # number of CSV part files (1 = single file)
+
+sc = SparkContext()
+glue_context = GlueContext(sc)
+spark = glue_context.spark_session
+job = Job(glue_context)
+job.init(args["JOB_NAME"], args)
+
+
+# ---------------------------------------------------------------------------
+# 2. Your attachment_df  (replace this block with however you build it)
+#    It must contain a column with the S3 path, e.g.
+#    s3://my-bucket/parent-folder/2024/invoice.pdf
+# ---------------------------------------------------------------------------
+# attachment_df = spark.read.parquet("s3://some-bucket/attachment_metadata/")
+# attachment_df = glue_context.create_data_frame.from_catalog(database="db", table_name="attachments")
+#
+# TIP: test first with   attachment_df = attachment_df.limit(1000)
+
+
+# ---------------------------------------------------------------------------
+# 3. Helpers (run on the executors)
+# ---------------------------------------------------------------------------
+def split_s3_path(path):
+    """Return (bucket, key) from 's3://bucket/key' / 's3a://bucket/key', or (SOURCE_BUCKET, key) for a bare key."""
+    path = path.strip()
+    if "://" in path:
+        bucket, _, key = path.split("://", 1)[1].partition("/")
+        return bucket, key
+    if not SOURCE_BUCKET:
+        raise ValueError("Path has no bucket and --SOURCE_BUCKET was not provided")
+    return SOURCE_BUCKET, path.lstrip("/")
+
+
+def build_dest_key(src_key):
+    """Keep the sub-folder structure below SOURCE_PREFIX, otherwise just the file name."""
+    if SOURCE_PREFIX and src_key.startswith(SOURCE_PREFIX + "/"):
+        relative = src_key[len(SOURCE_PREFIX) + 1:]
+    else:
+        relative = src_key.rsplit("/", 1)[-1]
+    return f"{DEST_PREFIX}/{relative}"
+
+
+def is_not_found(error):
+    return error.response.get("Error", {}).get("Code", "") in ("404", "NoSuchKey", "NotFound")
+
+
+def copy_one(s3, raw_path):
+    """Copy a single object. The source file is NEVER deleted."""
+    try:
+        src_bucket, src_key = split_s3_path(raw_path)
+        dest_key = build_dest_key(src_key)
+        dest_uri = f"s3://{DEST_BUCKET}/{dest_key}"
+
+        if src_bucket == DEST_BUCKET and src_key == dest_key:
+            return (raw_path, None, "SKIPPED", "source and destination are identical")
+
+        # Optional: makes re-runs cheap (HEAD is cheaper than COPY)
+        if SKIP_EXISTING:
+            try:
+                s3.head_object(Bucket=DEST_BUCKET, Key=dest_key)
+                return (raw_path, dest_uri, "SKIPPED", "already exists in destination")
+            except ClientError as e:
+                if not is_not_found(e):
+                    raise
+
+        # 1 API call per file. Attachments are < 30 MB, well under the 5 GB
+        # limit of copy_object, so no multipart copy is needed.
+        s3.copy_object(
+            CopySource={"Bucket": src_bucket, "Key": src_key},
+            Bucket=DEST_BUCKET,
+            Key=dest_key,
+        )
+
+        return (raw_path, dest_uri, "COPIED", None)
+
+    except ClientError as e:
+        return (raw_path, None, "MISSING" if is_not_found(e) else "FAILED", str(e))
+    except Exception as e:
+        return (raw_path, None, "FAILED", str(e))
+
+
+def copy_partition(rows):
+    # One client per task; boto3 clients are thread-safe, so the threads share it
+    s3 = boto3.client(
+        "s3",
+        config=Config(
+            retries={"max_attempts": 10, "mode": "adaptive"},   # backs off automatically on S3 503 SlowDown
+            max_pool_connections=THREADS_PER_TASK,
+        ),
+    )
+    paths = [r[0] for r in rows]
+    with ThreadPoolExecutor(max_workers=THREADS_PER_TASK) as pool:
+        for result in pool.map(lambda p: copy_one(s3, p), paths):
+            yield result
+
+
+# ---------------------------------------------------------------------------
+# 4. Run the copy in parallel
+# ---------------------------------------------------------------------------
+paths_df = (
+    attachment_df
+    .select(PATH_COLUMN)
+    .where(F.col(PATH_COLUMN).isNotNull())
+    .distinct()
+    .repartition(NUM_PARTITIONS)
+)
+
+result_schema = StructType([
+    StructField("source_path", StringType(), True),
+    StructField("dest_path", StringType(), True),
+    StructField("status", StringType(), True),
+    StructField("error", StringType(), True),
+])
+
+# MEMORY_AND_DISK: if memory runs short, Spark spills to disk instead of
+# recomputing (recomputing would copy every file a second time)
+result_df = (
+    spark.createDataFrame(paths_df.rdd.mapPartitions(copy_partition), result_schema)
+    .persist(StorageLevel.MEMORY_AND_DISK)
+)
+
+result_df.groupBy("status").count().show(truncate=False)   # first action: triggers all the copying
+
+failed_df = result_df.where("status = 'FAILED'")
+failed_count = failed_df.count()
+if failed_count > 0:
+    failed_df.show(20, truncate=False)
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit log -> CSV in S3
+#    s3://<DEST_BUCKET>/<AUDIT_LOG_PREFIX>/run_id=<run_ts>/part-*.csv
+# ---------------------------------------------------------------------------
+run_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+audit_df = (
+    result_df
+    .withColumn("error", F.regexp_replace("error", "[\r\n]+", " "))   # keep each record on one CSV line
+    .withColumn("run_id", F.lit(run_ts))
+    .withColumn("processed_at", F.current_timestamp())
+    .select("run_id", "processed_at", "source_path", "dest_path", "status", "error")
+)
+
+audit_path = f"s3://{DEST_BUCKET}/{AUDIT_LOG_PREFIX}/run_id={run_ts}/"
+(
+    audit_df.coalesce(AUDIT_LOG_FILES)
+    .write.mode("overwrite")
+    .option("header", True)
+    .option("escape", '"')
+    .csv(audit_path)
+)
+print(f"Audit log written to {audit_path}")
+
+result_df.unpersist()
+job.commit()
+
+if failed_count > 0:
+    raise RuntimeError(f"{failed_count} attachment(s) failed to copy - see the audit log at {audit_path}")
