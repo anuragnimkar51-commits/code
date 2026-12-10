@@ -1,0 +1,7 @@
+--DEST_BUCKET        my-archive-bucket
+--DEST_PREFIX        attachments/test
+--SOURCE_PREFIX      parent-folder
+--NUM_PARTITIONS     50
+--THREADS_PER_TASK   16
+--SKIP_EXISTING      true
+--AUDIT_LOG_FILES    1
